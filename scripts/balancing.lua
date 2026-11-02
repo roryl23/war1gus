@@ -319,6 +319,11 @@ DefineUnitType("unit-human-catapult-noattack",
                  SightRange = 5, 
 })
 
+AiRegisterUnitMode("unit-orc-catapult", "unit-orc-catapult-noattack")
+AiRegisterUnitMode("unit-orc-catapult-noattack", "unit-orc-catapult")
+AiRegisterUnitMode("unit-human-catapult", "unit-human-catapult-noattack")
+AiRegisterUnitMode("unit-human-catapult-noattack", "unit-human-catapult")
+
 -----------------------------------------------------------------------
 -- Elemental and Demon Rebalancing
 -----------------------------------------------------------------------
@@ -1494,10 +1499,11 @@ DefineUnitType("unit-human-first-town-hall", {
    AiBuildingRules = townHallBuildingRules,
    BuildingRules = townHallBuildingRules,
    OnReady = function (unit)
-      SetPlayerData(GetThisPlayer(), "Resources", "gold",
-                      GetPlayerData(GetThisPlayer(), "Resources", "gold") + GetUnitTypeData("unit-human-town-hall", "Costs", "gold"))
-      SetPlayerData(GetThisPlayer(), "Resources", "wood",
-                      GetPlayerData(GetThisPlayer(), "Resources", "wood") + GetUnitTypeData("unit-human-town-hall", "Costs", "wood"))
+      local owner = GetUnitVariable(unit, "Player")
+      SetPlayerData(owner, "Resources", "gold",
+                      GetPlayerData(owner, "Resources", "gold") + GetUnitTypeData("unit-human-town-hall", "Costs", "gold"))
+      SetPlayerData(owner, "Resources", "wood",
+                      GetPlayerData(owner, "Resources", "wood") + GetUnitTypeData("unit-human-town-hall", "Costs", "wood"))
       TransformUnit(unit, "unit-human-town-hall")
    end,
 })
@@ -1525,10 +1531,11 @@ DefineUnitType("unit-orc-first-town-hall", {
    AiBuildingRules = townHallBuildingRules,
    BuildingRules = townHallBuildingRules,
    OnReady = function (unit)
-      SetPlayerData(GetThisPlayer(), "Resources", "gold",
-                     GetPlayerData(GetThisPlayer(), "Resources", "gold") + GetUnitTypeData("unit-orc-town-hall", "Costs", "gold"))
-      SetPlayerData(GetThisPlayer(), "Resources", "wood",
-                     GetPlayerData(GetThisPlayer(), "Resources", "wood") + GetUnitTypeData("unit-orc-town-hall", "Costs", "wood"))
+      local owner = GetUnitVariable(unit, "Player")
+      SetPlayerData(owner, "Resources", "gold",
+                     GetPlayerData(owner, "Resources", "gold") + GetUnitTypeData("unit-orc-town-hall", "Costs", "gold"))
+      SetPlayerData(owner, "Resources", "wood",
+                     GetPlayerData(owner, "Resources", "wood") + GetUnitTypeData("unit-orc-town-hall", "Costs", "wood"))
       TransformUnit(unit, "unit-orc-town-hall")
    end,
 })
@@ -2415,3 +2422,6 @@ DefineUnitType("unit-sorceress",
 })
 
 DefineAllow("unit-sorceress", "AAAAAAAAAAAAAAAA")
+
+-- Include unit producers and research buttons registered by this overlay.
+DefineAiHelper()

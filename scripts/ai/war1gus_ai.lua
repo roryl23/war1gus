@@ -7,9 +7,27 @@ local UINT32_MODULUS = 4294967296
 local INT32_SIGN = 2147483648
 local MAX_ASYNC_RESPONSE_AGE = 499
 local MAX_PAGE_CHOICES = 509 -- wait plus up to two navigation choices
-local MAX_STATE_WORDS = 1048576 -- shared v3 frame cap with engine and server
+local MAX_STATE_WORDS = 1048576 -- shared state frame cap with engine and server
 local REJECTION_REWARD = -5
 local VERBOSE_LOGGING = os.getenv("WAR1GUS_AI_VERBOSE_LOG") == "1"
+local COLLECT_DEMONSTRATIONS = os.getenv("WAR1GUS_AI_COLLECT_DEMONSTRATIONS") == "1"
+local PREFIX_CYCLES = tonumber(os.getenv("WAR1GUS_AI_PREFIX_CYCLES") or "0")
+assert(PREFIX_CYCLES and PREFIX_CYCLES >= 0 and PREFIX_CYCLES == math.floor(PREFIX_CYCLES) and
+   (PREFIX_CYCLES == 0 or COLLECT_DEMONSTRATIONS),
+   "model prefix requires collect mode and a nonnegative integer cycle threshold")
+local SEMANTIC_VERBS = {
+   ["stop"] = 1, ["stand-ground"] = 2, ["explore"] = 3,
+   ["cancel-build"] = 4, ["cancel-research"] = 5,
+   ["cancel-upgrade-to"] = 6, ["cancel-training"] = 7,
+   ["move"] = 8, ["patrol"] = 9, ["attack-ground"] = 10,
+   ["resource-location"] = 11, ["unload"] = 12,
+   ["attack"] = 13, ["follow"] = 14, ["resource"] = 15,
+   ["repair"] = 16, ["board"] = 17, ["return-goods"] = 18,
+   ["build-at"] = 19, ["cast-position"] = 20, ["cast-unit"] = 21,
+   ["cast-self"] = 22, ["train"] = 23, ["research"] = 24,
+   ["upgrade-to"] = 25, ["cast-auto"] = 26, ["unit-mode"] = 27
+}
+
 
 local KIND_WAIT = 0
 local KIND_ACTOR = 13
@@ -28,6 +46,8 @@ local RESOURCE_WOOD = 2
 local OPENING_MINE_RADIUS = 12 -- legal town-hall sites near a mine, never a substitute for the build rule
 local OPENING_BUILD_TIMEOUT = 1800 -- release a worker whose hall order never finishes
 local UNIT_ACTION_TRAIN = 10 -- Stratagus UnitAction::Train
+local UNIT_ACTION_UPGRADE_TO = 11 -- Stratagus UnitAction::UpgradeTo
+local UNIT_ACTION_RESEARCH = 12 -- Stratagus UnitAction::Research
 local UNIT_ACTION_BUILT = 13 -- Stratagus UnitAction::Built
 local UNIT_ACTION_RESOURCE = 20 -- Stratagus UnitAction::Resource
 
@@ -57,11 +77,11 @@ local UNIT_ROLES = {
 
 local RETURN_GOODS_ACTION = {verb = "return-goods", target = "entity"}
 
--- Primitive orders are shared across actor types, subject to the worker
--- economy filters below; the engine remains the final authority on execution.
--- Stand-ground is intentionally absent: it suppresses autonomous attacking.
+-- Primitive orders are shared across actor types; the engine validates each
+-- complete order before presenting it to the policy.
 local PRIMITIVE_ACTIONS = {
    {verb = "stop", target = "none"},
+   {verb = "stand-ground", target = "none"},
    {verb = "explore", target = "position"},
    {verb = "cancel-build", target = "none"},
    {verb = "cancel-research", target = "none"},
@@ -81,8 +101,9 @@ local PRIMITIVE_ACTIONS = {
 }
 local CATALOG_TARGETS = {
    ["build-at"] = "position", ["cast-position"] = "position",
-   ["cast-unit"] = "entity", ["cast-self"] = "none", ["train"] = "none",
-   ["research"] = "none", ["upgrade-to"] = "none"
+   ["cast-unit"] = "entity", ["cast-self"] = "none", ["cast-auto"] = "none",
+   ["train"] = "none", ["research"] = "none",
+   ["upgrade-to"] = "none", ["unit-mode"] = "none"
 }
 local UNIT_METADATA = {}
 
@@ -165,6 +186,7 @@ local function TypeMetadata(ident)
          hash = StableHash32(ident),
          building = GetUnitTypeData(ident, "Building"),
          canAttack = GetUnitTypeData(ident, "CanAttack"),
+         selectable = not GetUnitTypeData(ident, "IsNotSelectable"),
          canStoreGold = GetUnitTypeData(ident, "CanStore", "gold"),
          canStoreWood = GetUnitTypeData(ident, "CanStore", "wood"),
          resource = GetUnitTypeData(ident, "GivesResource"),
@@ -192,10 +214,19 @@ local function ReadUnit(slot, playerIndex)
    if attackRange <= 0 then attackRange = metadata.attackRange end
    local owner = Number(GetUnitVariable(slot, "Player"))
    local role = UNIT_ROLES[ident] or 0
-   local currentAction, resourcePhase, carriedResourceId, resourcesHeld
+   local currentAction = owner == playerIndex and
+      math.min(255, math.floor(math.max(0,
+         Number(GetUnitVariable(slot, "CurrentAction"))))) or 0
+   local orderResource, orderArgument, orderGoal, orderX, orderY = 0, "", -1, -1, -1
+   if owner == playerIndex then
+      orderResource = Number(GetUnitVariable(slot, "CurrentOrderResource"))
+      orderArgument = GetUnitVariable(slot, "CurrentOrderArgument") or ""
+      orderGoal = Number(GetUnitVariable(slot, "CurrentOrderGoal"))
+      orderX = Number(GetUnitVariable(slot, "CurrentOrderPosX"))
+      orderY = Number(GetUnitVariable(slot, "CurrentOrderPosY"))
+   end
+   local resourcePhase, carriedResourceId, resourcesHeld
    if owner == playerIndex and role == 1 then
-      currentAction = math.min(255, math.floor(math.max(0,
-         Number(GetUnitVariable(slot, "CurrentAction")))))
       resourcePhase = math.min(255, math.floor(math.max(0,
          Number(GetUnitVariable(slot, "ResourcePhase")))))
       resourcesHeld = math.min(65535, math.floor(math.max(0,
@@ -214,10 +245,13 @@ local function ReadUnit(slot, playerIndex)
       hp = hp,
       maxHp = math.max(Number(GetUnitVariable(slot, "HitPoints", "Max")), 1),
       idle = GetUnitVariable(slot, "Idle"),
+      ready = hp > 0 and GetUnitVariable(slot, "Active") and
+         currentAction ~= UNIT_ACTION_BUILT,
       building = metadata.building,
+      selectable = metadata.selectable,
       depotReady = metadata.building and hp > 0 and
          GetUnitVariable(slot, "Active") and
-         Number(GetUnitVariable(slot, "CurrentAction")) ~= UNIT_ACTION_BUILT,
+         currentAction ~= UNIT_ACTION_BUILT,
       canStoreGold = metadata.canStoreGold, canStoreWood = metadata.canStoreWood,
       wall = GetUnitBoolFlag(slot, "Wall"),
       canAttack = metadata.canAttack,
@@ -226,7 +260,9 @@ local function ReadUnit(slot, playerIndex)
       hash = metadata.hash, attackRange = attackRange,
       sightRange = Number(GetUnitVariable(slot, "SightRange")),
       role = role, currentAction = currentAction, resourcePhase = resourcePhase,
-      carriedResourceId = carriedResourceId, resourcesHeld = resourcesHeld
+      carriedResourceId = carriedResourceId, resourcesHeld = resourcesHeld,
+      orderResource = orderResource, orderArgument = orderArgument,
+      orderGoal = orderGoal, orderX = orderX, orderY = orderY
    }
 end
 
@@ -238,7 +274,7 @@ local function NewWorldSnapshot(playerIndex)
       supply = Number(GetPlayerData(playerIndex, "Supply")),
       demand = Number(GetPlayerData(playerIndex, "Demand")),
       width = Number(Map.Info.MapWidth), height = Number(Map.Info.MapHeight),
-      entities = {}, own = {}, enemy = {}, bySlot = {},
+      entities = {}, own = {}, enemy = {}, bySlot = {}, readyCounts = {},
       ownAssets = {}, enemyAssets = {}, hasHall = false,
       hasReadyDepot = false, activeHarvesters = 0
    }
@@ -247,6 +283,9 @@ local function NewWorldSnapshot(playerIndex)
       if unit ~= nil then
          if unit.owner == playerIndex then
             if unit.role == 2 then world.hasHall = true end
+            if unit.ready then
+               world.readyCounts[unit.ident] = (world.readyCounts[unit.ident] or 0) + 1
+            end
             if unit.role == 1 and unit.currentAction == UNIT_ACTION_RESOURCE then
                world.activeHarvesters = world.activeHarvesters + 1
             end
@@ -264,12 +303,15 @@ local function NewWorldSnapshot(playerIndex)
          end
          -- Units inside a resource host remain observations, but cannot be
          -- selected as actors or targets until the host puts them on the map.
+         -- Unselectable owned units remain observations but cannot act.
          if unit.x >= 0 and unit.y >= 0 and
             unit.x < world.width and unit.y < world.height then
             local onMap = AiUnitOnMap(slot)
             if onMap then
                if unit.relation == RELATION_OWN then
-                  world.own[#world.own + 1] = unit
+                  if unit.selectable then
+                     world.own[#world.own + 1] = unit
+                  end
                elseif unit.relation == RELATION_ENEMY then
                   world.enemy[#world.enemy + 1] = unit
                end
@@ -278,6 +320,8 @@ local function NewWorldSnapshot(playerIndex)
             elseif unit.relation == RELATION_OWN and unit.role == 1 and
                unit.currentAction == 20 then
                world.entities[#world.entities + 1] = unit
+               world.offMapBySlot = world.offMapBySlot or {}
+               world.offMapBySlot[unit.slot] = unit
             end
          end
       end
@@ -414,7 +458,7 @@ local function TerminalOutcome(playerIndex)
    return nil
 end
 
-local function EntityWords(unit)
+local function EntityWords(unit, world)
    local flags = 0
    if unit.canAttack then flags = flags + 1 end
    if unit.building then flags = flags + 2 end
@@ -422,13 +466,23 @@ local function EntityWords(unit)
    if unit.idle then flags = flags + 8 end
    local resourceKind, attackRange, sightRange =
       unit.resourceKind, unit.attackRange, unit.sightRange
-   if unit.role == 1 and unit.relation == RELATION_OWN then
+   if unit.relation == RELATION_OWN then
       flags = flags + 16 * unit.currentAction
+   end
+   if unit.role == 1 and unit.relation == RELATION_OWN then
       sightRange = math.min(255, math.floor(math.max(0, sightRange))) +
          256 * unit.resourcePhase
       resourceKind = resourceKind + 16 * unit.carriedResourceId
       attackRange = math.min(255, math.floor(math.max(0, attackRange))) +
          256 * unit.resourcesHeld
+   end
+   local goal = world.bySlot[unit.orderGoal] or
+      (world.offMapBySlot and world.offMapBySlot[unit.orderGoal])
+   local goalIndex = goal and goal.entityIndex or 0
+   local targetX, targetY = 0, 0
+   if unit.orderX >= 0 and unit.orderY >= 0 and
+      unit.orderX < world.width and unit.orderY < world.height then
+      targetX, targetY = unit.orderX + 1, unit.orderY + 1
    end
    return {
       NonNegativeWord(unit.slot), UInt32(unit.hash), NonNegativeWord(unit.relation),
@@ -436,7 +490,10 @@ local function EntityWords(unit)
       NonNegativeWord(unit.hp), NonNegativeWord(unit.maxHp),
       NonNegativeWord(unit.goldCost), NonNegativeWord(unit.woodCost),
       NonNegativeWord(flags), NonNegativeWord(resourceKind),
-      NonNegativeWord(attackRange), NonNegativeWord(sightRange)
+      NonNegativeWord(attackRange), NonNegativeWord(sightRange),
+      NonNegativeWord(unit.orderResource),
+      unit.orderArgument ~= "" and StableHash32(unit.orderArgument) or 0,
+      NonNegativeWord(goalIndex), NonNegativeWord(targetX), NonNegativeWord(targetY)
    }
 end
 
@@ -447,6 +504,33 @@ end
 local function ActionIdentity(action)
    return StableHash32(action.verb .. ":" .. (action.argument or ""))
 end
+local function ActionCosts(action)
+   if action == nil then return 0, 0 end
+   if action.verb == "train" or action.verb == "build-at" or
+      action.verb == "upgrade-to" then
+      local metadata = TypeMetadata(action.argument)
+      return metadata.goldCost, metadata.woodCost
+   end
+   if action.verb == "research" then
+      local upgrade = Upgrades[action.argument]
+      if upgrade ~= nil then
+         return Number(upgrade.Costs[1]), Number(upgrade.Costs[2])
+      end
+   end
+   return 0, 0
+end
+
+local function ActionMetadata(world, action)
+   if action == nil then return 0, 0, 0, 0 end
+   local gold, wood = ActionCosts(action)
+   local count = 0
+   if action.verb == "train" or action.verb == "build-at" or
+      action.verb == "upgrade-to" or action.verb == "unit-mode" then
+      count = world.readyCounts[action.argument] or 0
+   end
+   return SEMANTIC_VERBS[action.verb] or 0, gold, wood, count
+end
+
 
 local function CompatibleDepot(worker, depot, playerIndex)
    return worker.role == 1 and worker.resourcesHeld > 0 and
@@ -468,9 +552,11 @@ local function ReturningOnResource(world, worker)
 end
 
 local function BusyProduction(actor)
-   if not actor.building then return false end
-   local action = Number(GetUnitVariable(actor.slot, "CurrentAction"))
-   return action == UNIT_ACTION_BUILT or action == UNIT_ACTION_TRAIN
+   return actor.building and
+      (actor.currentAction == UNIT_ACTION_BUILT or
+       actor.currentAction == UNIT_ACTION_TRAIN or
+       actor.currentAction == UNIT_ACTION_UPGRADE_TO or
+       actor.currentAction == UNIT_ACTION_RESEARCH)
 end
 
 local function ProtectedHarvester(world, actor)
@@ -483,20 +569,21 @@ local function ActionsForActor(playerIndex, world, actor)
    local carrying = actor.role == 1 and actor.resourcesHeld > 0
    local canReturn = carrying and HasCompatibleDepot(world, actor)
    local harvesting = actor.role == 1 and actor.currentAction == UNIT_ACTION_RESOURCE
-   if canReturn and not harvesting then
-      return {RETURN_GOODS_ACTION}
-   end
    if not harvesting then
       for _, action in ipairs(PRIMITIVE_ACTIONS) do
-         if (actor.role == 1 or
-            (action.verb ~= "resource" and action.verb ~= "resource-location")) and
+         local cancel = string.sub(action.verb, 1, 7) == "cancel-"
+         if (not BusyProduction(actor) or cancel) and
+            (actor.role == 1 or
+             (action.verb ~= "resource" and action.verb ~= "resource-location")) and
             (action.verb ~= "stop" or not actor.idle) and
             (action.verb ~= "return-goods" or canReturn) then
             actions[#actions + 1] = action
          end
       end
    end
-   for _, entry in ipairs(AiActionCatalog(playerIndex)) do
+   if BusyProduction(actor) then return actions end
+   world.catalog = world.catalog or AiActionCatalog(playerIndex)
+   for _, entry in ipairs(world.catalog) do
       if entry.actor == actor.ident then
          local target = CATALOG_TARGETS[entry.verb]
          if target ~= nil and
@@ -639,7 +726,7 @@ local function NewStage(stage, world)
       return {kind = "actor", page = 0}
    end
    local actor = ActorStillPresent(world, stage.actor)
-   if actor == nil or BusyProduction(actor) or ReturningOnResource(world, actor) or
+   if actor == nil or ReturningOnResource(world, actor) or
       ProtectedHarvester(world, actor) then
       return {kind = "actor", page = 0}
    end
@@ -693,6 +780,29 @@ local function CanOfferCommand(playerIndex, probe, batch, action, target)
    return AiCanPublishCommandBatch(playerIndex, batch)
 end
 
+-- Forest rows are sorted; test the closest row first but retain every legal
+-- column. The Y here is context for X, never the Y chosen at the next stage.
+local function NearestLegalForestY(playerIndex, stage, x, ys, fresh, probe, batch, position)
+   local lo, hi = 1, #ys + 1
+   while lo < hi do
+      local mid = math.floor((lo + hi) / 2)
+      if ys[mid] < stage.actor.y then lo = mid + 1 else hi = mid end
+   end
+   local below, above = lo - 1, lo
+   while below >= 1 or above <= #ys do
+      local useBelow = above > #ys or
+         (below >= 1 and stage.actor.y - ys[below] <= ys[above] - stage.actor.y)
+      local y
+      if useBelow then y = ys[below]; below = below - 1
+      else y = ys[above]; above = above + 1 end
+      position[1], position[2] = x, y
+      if (fresh or GetTileTerrainHasFlag(x, y, "forest")) and
+         CanOfferCommand(playerIndex, probe, batch, stage.action, position) then
+         return y
+      end
+   end
+end
+
 local function EntityTargetAllowed(playerIndex, world, actor, action, entity)
    return world.bySlot[entity.slot] == entity and
       (action.verb ~= "resource" or
@@ -723,65 +833,95 @@ local function ActionAvailable(playerIndex, world, actor, action, probe, batch, 
    end
    if action.verb == "cast-position" then return true end
    if action.verb == "resource-location" then
-      for x = 0, world.width - 1 do
-         position[1] = x
-         for y = 0, world.height - 1 do
-            if GetTileTerrainHasFlag(x, y, "forest") then
-               position[2] = y
-               if CanOfferCommand(playerIndex, probe, batch, action, position) then
-                  return true
+      if world.firstForest == nil then
+         world.firstForest = false
+         for x = 0, world.width - 1 do
+            if world.firstForest then break end
+            for y = 0, world.height - 1 do
+               if GetTileTerrainHasFlag(x, y, "forest") then
+                  world.firstForest = {x, y}
+                  break
                end
             end
          end
       end
-      return false
+      if not world.firstForest then return false end
+      position[1], position[2] = world.firstForest[1], world.firstForest[2]
+      return CanOfferCommand(playerIndex, probe, batch, action, position)
    end
    -- Movement, patrol, explore, attack-ground, and unload depend on actor
    -- capability rather than which on-map coordinate is supplied.
    position[1], position[2] = actor.x, actor.y
    return CanOfferCommand(playerIndex, probe, batch, action, position)
 end
+-- Both actor eligibility and the next action menu use the same preflight.
+-- The mask records verbs offered at the action stage (before target selection).
+local function OfferedActionsForActor(playerIndex, world, actor, keepActions)
+   local actions = ActionsForActor(playerIndex, world, actor)
+   local probe = {actor = actor.slot}
+   local batch, position = {probe}, {actor.x, actor.y}
+   local mask, count = 0, 0
+   for _, action in ipairs(actions) do
+      if ActionAvailable(playerIndex, world, actor, action, probe, batch, position) then
+         local verbId = assert(SEMANTIC_VERBS[action.verb], "unknown offered action verb")
+         local bit = 2 ^ (verbId - 1)
+         if mask % (2 * bit) < bit then mask = mask + bit end
+         if keepActions then
+            count = count + 1
+            actions[count] = action
+         end
+      end
+   end
+   if keepActions then
+      for index = count + 1, #actions do actions[index] = nil end
+   end
+   return mask, actions
+end
+
 
 local function StageOptions(playerIndex, world, stage)
    local options = {}
    local actorIndex = stage.actor and stage.actor.entityIndex or 0
    local actionHash = stage.action and ActionIdentity(stage.action) or 0
    local probe, batch, position
-   if stage.kind ~= "actor" then
+   if stage.kind ~= "actor" and stage.kind ~= "action" then
       probe = {actor = stage.actor.slot}
       batch = {probe}
       if stage.kind ~= "entity" then position = {0, 0} end
    end
    if stage.kind == "actor" then
-      local catalog = world.hasHall and AiActionCatalog(playerIndex)
+      world.catalog = AiActionCatalog(playerIndex)
+      local catalog = world.hasHall and world.catalog
       for _, actor in ipairs(world.own) do
          if actor.slot ~= world.openingBuilder and
-            not BusyProduction(actor) and not ReturningOnResource(world, actor) and
+            not ReturningOnResource(world, actor) and
             not ProtectedHarvester(world, actor) then
-            options[#options + 1] = {
-               kind = KIND_ACTOR, actor = actor.entityIndex, value = actor,
-               hash = actor.hash, preferred =
-                  (OpeningWorker(world, actor) or
-                   (actor.role == 1 and actor.idle and world.hasReadyDepot and
-                    world.activeHarvesters < 2) or
-                   (catalog and PreferredCombatProducer(playerIndex, world, actor, catalog))) and 1 or 0
-            }
+            local verbMask = OfferedActionsForActor(playerIndex, world, actor, false)
+            if verbMask ~= 0 then
+               options[#options + 1] = {
+                  kind = KIND_ACTOR, actor = actor.entityIndex, value = actor,
+                  hash = actor.hash, offeredVerbMask = verbMask, preferred =
+                     (OpeningWorker(world, actor) or
+                      (actor.role == 1 and actor.idle and world.hasReadyDepot and
+                       world.activeHarvesters < 2) or
+                      (catalog and PreferredCombatProducer(playerIndex, world, actor, catalog))) and 1 or 0
+               }
+            end
          end
       end
    elseif stage.kind == "action" then
-      for _, action in ipairs(ActionsForActor(playerIndex, world, stage.actor)) do
-         if ActionAvailable(playerIndex, world, stage.actor, action, probe, batch, position) then
-            options[#options + 1] = {
-               kind = KIND_ACTION, actor = actorIndex, value = action,
-               hash = ActionIdentity(action),
-               preferred = (OpeningWorker(world, stage.actor) and OpeningHallAction(action) or
-                  (stage.actor.role == 1 and stage.actor.idle and world.hasReadyDepot and
-                   world.activeHarvesters < 2 and
-                   (action.verb == "resource" or action.verb == "resource-location")) or
-                  (world.hasHall and action.verb == "train" and stage.actor.idle and
-                   stage.actor.depotReady and TypeMetadata(action.argument).canAttack)) and 1 or 0
-            }
-         end
+      local _, actions = OfferedActionsForActor(playerIndex, world, stage.actor, true)
+      for _, action in ipairs(actions) do
+         options[#options + 1] = {
+            kind = KIND_ACTION, actor = actorIndex, value = action,
+            hash = ActionIdentity(action),
+            preferred = (OpeningWorker(world, stage.actor) and OpeningHallAction(action) or
+               (stage.actor.role == 1 and stage.actor.idle and world.hasReadyDepot and
+                world.activeHarvesters < 2 and
+                (action.verb == "resource" or action.verb == "resource-location")) or
+               (world.hasHall and action.verb == "train" and stage.actor.idle and
+                stage.actor.depotReady and TypeMetadata(action.argument).canAttack)) and 1 or 0
+         }
       end
    elseif stage.kind == "entity" then
       for _, entity in ipairs(world.entities) do
@@ -822,16 +962,13 @@ local function StageOptions(playerIndex, world, stage)
          if stage.actor.role == 1 then
             local sites, fresh = ForestSites(world, stage)
             for _, x in ipairs(sites.xs) do
-               for _, y in ipairs(sites.byX[x]) do
-                  position[1], position[2] = x, y
-                  if (fresh or GetTileTerrainHasFlag(x, y, "forest")) and
-                     CanOfferCommand(playerIndex, probe, batch, stage.action, position) then
-                     options[#options + 1] = {
-                        kind = KIND_X, actor = actorIndex, hash = actionHash,
-                        x = x, value = x
-                     }
-                     break
-                  end
+               local y = NearestLegalForestY(playerIndex, stage, x, sites.byX[x],
+                  fresh, probe, batch, position)
+               if y ~= nil then
+                  options[#options + 1] = {
+                     kind = KIND_X, actor = actorIndex, hash = actionHash,
+                     x = x, y = y, value = x
+                  }
                end
             end
          end
@@ -905,24 +1042,40 @@ local function StageOptions(playerIndex, world, stage)
          end
       end
    end
+   local verb, gold, wood, count = ActionMetadata(world, stage.action)
+   if stage.kind ~= "actor" then
+      for _, option in ipairs(options) do
+         option.verbId, option.goldCost, option.woodCost, option.ownedCount =
+            verb, gold, wood, count
+         if stage.kind == "action" then
+            option.verbId, option.goldCost, option.woodCost, option.ownedCount =
+               ActionMetadata(world, option.value)
+         end
+      end
+   end
    return options
 end
 
+-- Word 13 is the action-menu verb bitset only for root actor choices;
+-- wait, page, and every downstream-stage candidate publish zero.
 local function CandidateWords(option)
    return {
       NonNegativeWord(option.kind), NonNegativeWord(option.actor),
       NonNegativeWord(option.target), UInt32(option.hash),
       NonNegativeWord(option.x), NonNegativeWord(option.y),
-      option.preferred or 0, 0, 0, 0, 0, 0
+      option.preferred or 0, NonNegativeWord(option.verbId),
+      NonNegativeWord(option.goldCost), NonNegativeWord(option.woodCost),
+      NonNegativeWord(option.ownedCount), 0,
+      NonNegativeWord(option.offeredVerbMask)
    }
 end
 
 local function StageCandidates(playerIndex, world, stage)
    local options = StageOptions(playerIndex, world, stage)
-   local maxCandidates = math.floor((MAX_STATE_WORDS - 22 - 14 * #world.entities) / 12)
+   local maxCandidates = math.floor((MAX_STATE_WORDS - 22 - 19 * #world.entities) / 13)
    if maxCandidates < 1 or (maxCandidates == 1 and #options > 0) or
       (maxCandidates == 2 and #options > 1) then
-      error("v3 observation cannot represent all entities and paged choices")
+      error("v5 observation cannot represent all entities and paged choices")
    end
    local pageSize = math.max(1, math.min(MAX_PAGE_CHOICES, maxCandidates - 3))
    local forwardOnly = maxCandidates == 3
@@ -1005,7 +1158,7 @@ local function BuildObservation(playerIndex, world, stage, terminal)
    end
    local raceId = GetPlayerData(playerIndex, "RaceName") == race1 and 0 or 1
    local state = {
-      3, NonNegativeWord(playerIndex), NonNegativeWord(raceId),
+      5, NonNegativeWord(playerIndex), NonNegativeWord(raceId),
       NonNegativeWord(GameCycle), NonNegativeWord(world.gold), NonNegativeWord(world.wood),
       NonNegativeWord(world.supply), NonNegativeWord(world.demand),
       NonNegativeWord(world.width), NonNegativeWord(world.height),
@@ -1030,9 +1183,54 @@ local function BuildObservation(playerIndex, world, stage, terminal)
          {name = "total_enemy_asset_damage", value = tostring(GetPlayerData(playerIndex, "TotalEnemyAssetDamage"))}
       })
    end
-   for _, entity in ipairs(world.entities) do AppendWords(state, EntityWords(entity)) end
+   for _, entity in ipairs(world.entities) do AppendWords(state, EntityWords(entity, world)) end
    for _, record in ipairs(records) do AppendWords(state, record) end
    return state, plans, components
+end
+
+-- CurrentAction is the engine's current order ordinal; no Lua order-target
+-- inspection API exists, so pair it with position over successive actor stages.
+local function LogWorkerOrders(playerIndex, sequence, world)
+   if not VERBOSE_LOGGING then return end
+   for _, worker in ipairs(world.ownAssets) do
+      if worker.role == 1 then
+         War1gusAiLog("war1gus-ai.worker-order", {
+            {name = "player", value = tostring(playerIndex)},
+            {name = "sequence", value = tostring(sequence)},
+            {name = "cycle", value = tostring(GameCycle)},
+            {name = "actor", value = tostring(worker.slot)},
+            {name = "actor_ident", value = JsonString(worker.ident)},
+            {name = "current_action", value = tostring(worker.currentAction)},
+            {name = "idle", value = tostring(worker.idle)},
+            {name = "x", value = tostring(worker.x)},
+            {name = "y", value = tostring(worker.y)},
+            {name = "hp", value = tostring(worker.hp)},
+            {name = "resource_phase", value = tostring(worker.resourcePhase)},
+            {name = "resources_held", value = tostring(worker.resourcesHeld)},
+            {name = "carried_resource_id", value = tostring(worker.carriedResourceId)},
+            {name = "gold", value = tostring(world.gold)},
+            {name = "wood", value = tostring(world.wood)},
+            {name = "supply", value = tostring(world.supply)},
+            {name = "demand", value = tostring(world.demand)}
+         })
+      end
+   end
+   for _, building in ipairs(world.ownAssets) do
+      if building.building then
+         War1gusAiLog("war1gus-ai.construction", {
+            {name = "player", value = tostring(playerIndex)},
+            {name = "sequence", value = tostring(sequence)},
+            {name = "cycle", value = tostring(GameCycle)},
+            {name = "actor", value = tostring(building.slot)},
+            {name = "actor_ident", value = JsonString(building.ident)},
+            {name = "current_action", value = tostring(Number(GetUnitVariable(building.slot, "CurrentAction")))},
+            {name = "x", value = tostring(building.x)},
+            {name = "y", value = tostring(building.y)},
+            {name = "hp", value = tostring(building.hp)},
+            {name = "max_hp", value = tostring(building.maxHp)}
+         })
+      end
+   end
 end
 
 function War1gusAiFinalState(playerIndex, terminal)
@@ -1081,6 +1279,11 @@ local function EndPlayer(playerIndex, terminal)
       {name = "reward", value = tostring(reward)}
    })
 end
+-- The curriculum terminal trigger can fire after teacher takeover, when this
+-- callback no longer runs the model branch. Reuse the idempotent reward/end path.
+function War1gusAiFinishPlayer(playerIndex, outcome)
+   EndPlayer(playerIndex, outcome)
+end
 
 local function FinalizeEndedPlayers()
    local server = stratagus.gameData.War1gusAiServer
@@ -1098,10 +1301,13 @@ end
 
 local function PublishSelection(playerIndex, sequence, stage, target, world)
    local actor = ActorStillPresent(world, stage.actor)
-   if actor == nil or BusyProduction(actor) then return false, "stale-actor" end
+   if actor == nil or (BusyProduction(actor) and
+      string.sub(stage.action.verb, 1, 7) ~= "cancel-") then
+      return false, "stale-actor"
+   end
    if actor.role == 1 and actor.resourcesHeld > 0 and
-      HasCompatibleDepot(world, actor) and
-      (actor.currentAction == UNIT_ACTION_RESOURCE or stage.action.verb ~= "return-goods") then
+      actor.currentAction == UNIT_ACTION_RESOURCE and
+      HasCompatibleDepot(world, actor) then
       return false, "stale-actor"
    end
    if actor.role == 1 and actor.currentAction == UNIT_ACTION_RESOURCE and
@@ -1149,15 +1355,54 @@ local function PublishSelection(playerIndex, sequence, stage, target, world)
       actor = actor.slot, verb = stage.action.verb,
       argument = CommandArgument(stage.action, target)
    }
+   local actorAction, actorIdle, actorX, actorY
+   if VERBOSE_LOGGING then
+      actorAction = Number(GetUnitVariable(actor.slot, "CurrentAction"))
+      actorIdle = GetUnitVariable(actor.slot, "Idle")
+      actorX = Number(GetUnitVariable(actor.slot, "PosX"))
+      actorY = Number(GetUnitVariable(actor.slot, "PosY"))
+   end
    local published = AiPublishCommandBatch(playerIndex, sequence, {command})
    if VERBOSE_LOGGING then
-      War1gusAiLog("war1gus-ai.publish", {
+      local argument = command.argument
+      local argumentKind = type(argument)
+      local product = command.verb == "build-at" or command.verb == "train"
+         or command.verb == "upgrade-to"
+      local metadata = product and TypeMetadata(stage.action.argument) or nil
+      local fields = {
          {name = "player", value = tostring(playerIndex)},
          {name = "sequence", value = tostring(sequence)},
+         {name = "cycle", value = tostring(GameCycle)},
          {name = "actor", value = tostring(actor.slot)},
+         {name = "actor_ident", value = JsonString(actor.ident)},
+         {name = "actor_current_action", value = tostring(actorAction)},
+         {name = "actor_idle", value = tostring(actorIdle)},
+         {name = "actor_x", value = tostring(actorX)},
+         {name = "actor_y", value = tostring(actorY)},
+         {name = "actor_resources_held", value = tostring(actor.resourcesHeld or 0)},
          {name = "verb", value = JsonString(command.verb)},
+         {name = "argument_kind", value = JsonString(argumentKind)},
+         {name = "argument_value", value = argumentKind == "string" and JsonString(argument) or
+            argumentKind == "number" and tostring(argument) or "null"},
+         {name = "argument_type", value = argumentKind == "table" and argument.type and JsonString(argument.type) or
+            product and JsonString(stage.action.argument) or "null"},
+         {name = "argument_spell", value = argumentKind == "table" and argument.spell and JsonString(argument.spell) or
+            (command.verb == "cast-self" and JsonString(stage.action.argument) or "null")},
+         {name = "argument_target", value = argumentKind == "table" and argument.target and tostring(argument.target) or
+            (stage.action.target == "entity" and tostring(argument) or "null")},
+         {name = "argument_x", value = argumentKind == "table" and tostring(argument.x or argument[1] or "null") or "null"},
+         {name = "argument_y", value = argumentKind == "table" and tostring(argument.y or argument[2] or "null") or "null"},
+         {name = "gold", value = tostring(world.gold)},
+         {name = "wood", value = tostring(world.wood)},
+         {name = "supply", value = tostring(world.supply)},
+         {name = "demand", value = tostring(world.demand)},
+         {name = "cost_gold", value = metadata and tostring(metadata.goldCost) or "null"},
+         {name = "cost_wood", value = metadata and tostring(metadata.woodCost) or "null"},
+         {name = "production_preflight", value = (command.verb == "build-at" or command.verb == "train") and "true" or "null"},
+         {name = "build_site_preflight", value = command.verb == "build-at" and "true" or "null"},
          {name = "published", value = tostring(published)}
-      })
+      }
+      War1gusAiLog("war1gus-ai.publish", fields)
    end
    if published then
       if stage.openingBuild then
@@ -1184,10 +1429,15 @@ local function NextStage(playerIndex, stage, choice, sequence, world)
    end
    if stage.kind == "actor" and choice.kind == KIND_ACTOR then
       local actor = ActorStillPresent(world, choice.value)
-      if actor == nil or BusyProduction(actor) or ReturningOnResource(world, actor) or
-         ProtectedHarvester(world, actor) then
+      if actor == nil or actor.slot == world.openingBuilder or
+         ReturningOnResource(world, actor) or ProtectedHarvester(world, actor) then
          return nil, false, false
       end
+      -- Synchronous selection retains the just-enumerated mask; an async reply
+      -- must preflight the actor against its new world snapshot.
+      local verbMask = (actor == choice.value and choice.offeredVerbMask)
+         or OfferedActionsForActor(playerIndex, world, actor, false)
+      if verbMask == 0 then return nil, false, false end
       return {kind = "action", actor = actor, page = 0}, false, true
    end
    if stage.kind == "action" and choice.kind == KIND_ACTION then
@@ -1254,9 +1504,238 @@ local function LogReward(playerIndex, components)
    })
 end
 
+
+local function DemonstrationArgument(action, argument)
+   if action.verb == "build-at" then
+      return type(argument) == "table" and argument.type
+   end
+   if action.verb == "cast-position" or action.verb == "cast-unit" then
+      return type(argument) == "table" and argument.spell
+   end
+   if action.target == "none" then return argument end
+   return nil
+end
+
+local function DemonstrationCoordinates(action, argument)
+   if type(argument) ~= "table" then return nil, nil end
+   if action.verb == "build-at" or action.verb == "cast-position" then
+      return argument.x, argument.y
+   end
+   return argument[1], argument[2]
+end
+
+local function DemonstrationChoice(stage, option, command)
+   if stage.kind == "actor" then
+      return option.kind == KIND_ACTOR and option.value.slot == command.actor
+   end
+   if stage.kind == "action" then
+      return option.kind == KIND_ACTION and option.value.verb == command.verb and
+         option.value.argument == DemonstrationArgument(option.value, command.argument)
+   end
+   if stage.kind == "entity" then
+      local target = stage.action.verb == "cast-unit" and
+         type(command.argument) == "table" and command.argument.target or command.argument
+      return option.kind == KIND_ENTITY and option.value.slot == target
+   end
+   local x, y = DemonstrationCoordinates(stage.action, command.argument)
+   if stage.kind == "x" then return option.kind == KIND_X and option.value == x end
+   if stage.kind == "y" then return option.kind == KIND_Y and option.value == y end
+   return false
+end
+
+local function DemonstrationCommandJson(command)
+   if command.verb == "wait" then return "{\"verb\":\"wait\"}" end
+   local fields = {"\"actor\":" .. tostring(command.actor),
+      "\"verb\":" .. JsonString(command.verb)}
+   local argument = command.argument
+   if type(argument) == "string" then
+      fields[#fields + 1] = "\"argument\":" .. JsonString(argument)
+   elseif type(argument) == "number" then
+      fields[#fields + 1] = "\"argument\":" .. tostring(argument)
+   elseif type(argument) == "table" then
+      if argument[1] ~= nil and argument[2] ~= nil then
+         fields[#fields + 1] = "\"argument\":[" ..
+            tostring(argument[1]) .. "," .. tostring(argument[2]) .. "]"
+      else
+         local parts = {}
+         for _, key in ipairs({"type", "spell", "target", "x", "y"}) do
+            local value = argument[key]
+            if value ~= nil then
+               parts[#parts + 1] = JsonString(key) .. ":" ..
+                  (type(value) == "string" and JsonString(value) or tostring(value))
+            end
+         end
+         fields[#fields + 1] = "\"argument\":{" .. table.concat(parts, ",") .. "}"
+      end
+   end
+   return "{" .. table.concat(fields, ",") .. "}"
+end
+
+local function NextDemonstrationSequence(playerIndex)
+   local aiState = stratagus.gameData.AIState
+   aiState.war1gusDemonstrationSequence = aiState.war1gusDemonstrationSequence or {}
+   local sequences = aiState.war1gusDemonstrationSequence
+   local sequence = sequences[playerIndex] or 0
+   sequences[playerIndex] = (sequence + 1) % UINT32_MODULUS
+   return sequence
+end
+
+local function LogDemonstrationLabel(label, cycle, commandJson, demonstrationId)
+   War1gusAiLog("war1gus-ai.demonstration", {
+      {name = "state", value = "[" .. table.concat(label.state, ",") .. "]"},
+      {name = "selected", value = tostring(label.selected)},
+      {name = "stage", value = JsonString(label.stage)},
+      {name = "cycle", value = tostring(cycle)},
+      {name = "command", value = commandJson},
+      {name = "demonstration_id", value = JsonString(demonstrationId)}
+   })
+end
+
+-- Called by the same DefineAi callback as inference, once per decision tick.
+-- A teacher intention survives between stages; labels only become evidence
+-- after the final stage actually publishes the command.
+local function TeacherStep(playerIndex)
+   local propose, notify = War1gusAiTeacherProposal, War1gusAiTeacherEvent
+   if type(propose) ~= "function" or type(notify) ~= "function" then return end
+   local aiState = stratagus.gameData.AIState
+   aiState.war1gusTeacherSelections = aiState.war1gusTeacherSelections or {}
+   local selections = aiState.war1gusTeacherSelections
+   local selection = selections[playerIndex]
+   local world = NewWorldSnapshot(playerIndex)
+   local previousStage = selection and selection.stage
+   local stage = NewStage(previousStage, world)
+   local function abort(reason)
+      if selection then
+         notify("publication", playerIndex, selection.command, selection.cycle,
+            selection.id, false, reason)
+      end
+      selections[playerIndex] = nil
+   end
+   if TerminalOutcome(playerIndex) ~= nil then
+      abort("terminal")
+      return
+   end
+   if previousStage and previousStage.kind ~= "actor" and stage.kind == "actor" then
+      abort("stale-selection")
+      return
+   end
+   if selection == nil then
+      local command = propose(playerIndex)
+      if command == nil then
+         local state = BuildObservation(playerIndex, world, stage, nil)
+         local cycle, sequence = GameCycle, NextDemonstrationSequence(playerIndex)
+         local id = tostring(playerIndex) .. ":" .. tostring(cycle) .. ":" .. tostring(sequence)
+         local wait = {verb = "wait"}
+         if notify("wait", playerIndex, wait, cycle, id, true, "pending", id) then
+            LogDemonstrationLabel({state = state, selected = 0, stage = "actor"},
+               cycle, DemonstrationCommandJson(wait), id)
+         end
+         return
+      end
+      local cycle, sequence = GameCycle, NextDemonstrationSequence(playerIndex)
+      selection = {command = command, stage = stage, cycle = cycle,
+         sequence = sequence, id = tostring(playerIndex) .. ":" ..
+            tostring(cycle) .. ":" .. tostring(sequence),
+         labels = {}, visitedPages = {}}
+      selections[playerIndex] = selection
+      notify("attempt", playerIndex, command, cycle, selection.id, true, "selected")
+   end
+   local state, plans = BuildObservation(playerIndex, world, stage, nil)
+   local selected
+   for index = 2, #plans do
+      if DemonstrationChoice(stage, plans[index], selection.command) then
+         selected = index
+         break
+      end
+   end
+   if selected == nil then
+      local pageKey = stage.kind .. ":" .. tostring(stage.page)
+      if selection.visitedPages[pageKey] then
+         abort("command-not-in-catalog")
+         return
+      end
+      selection.visitedPages[pageKey] = true
+      for index = 2, #plans do
+         if plans[index].kind == KIND_PAGE and
+            plans[index].value == stage.page + 1 then
+            selected = index
+            break
+         end
+      end
+      if selected == nil then
+         abort("command-not-in-catalog")
+         return
+      end
+   end
+   selection.labels[#selection.labels + 1] = {
+      state = state, selected = selected - 1, stage = stage.kind, cycle = GameCycle
+   }
+   local nextStage, completed, accepted, reason =
+      NextStage(playerIndex, stage, plans[selected], selection.sequence, world)
+   if not accepted then
+      abort(reason or "stale-selection")
+      return
+   end
+   if completed then
+      notify("publication", playerIndex, selection.command, selection.cycle,
+         selection.id, true, "published", selection.id)
+      local commandJson = DemonstrationCommandJson(selection.command)
+      for _, label in ipairs(selection.labels) do
+         LogDemonstrationLabel(label, label.cycle, commandJson, selection.id)
+      end
+      selections[playerIndex] = nil
+   else
+      selection.stage = nextStage
+   end
+end
+
 function War1gusAI()
    if not AiExternalDecisionAuthority() then return end
    local playerIndex = AiPlayer()
+   local prefix, prefixWorld, prefixStage
+   if COLLECT_DEMONSTRATIONS then
+      if PREFIX_CYCLES == 0 then TeacherStep(playerIndex); return end
+      local aiState = stratagus.gameData.AIState
+      aiState.war1gusPrefixReceipts = aiState.war1gusPrefixReceipts or {}
+      prefix = aiState.war1gusPrefixReceipts[playerIndex]
+      if prefix == nil then
+         prefix = {steps = 0, handedOff = false}
+         aiState.war1gusPrefixReceipts[playerIndex] = prefix
+      end
+      if prefix.handedOff then TeacherStep(playerIndex); return end
+      local stages = aiState.war1gusSelectionStages
+      local stage = stages and stages[playerIndex]
+      local server = stratagus.gameData.War1gusAiServer
+      if GameCycle >= PREFIX_CYCLES and prefix.steps > 0 and
+         (server == nil or server.pending[playerIndex] == nil) and
+         TerminalOutcome(playerIndex) == nil then
+         if stage ~= nil and stage.kind ~= "actor" then
+            prefixWorld = NewWorldSnapshot(playerIndex)
+            prefixStage = NewStage(stage, prefixWorld)
+            stage = prefixStage
+         end
+         if stage == nil or stage.kind == "actor" then
+            prefix.handedOff = true
+            aiState.war1gusDemonstrationSequence =
+               aiState.war1gusDemonstrationSequence or {}
+            aiState.war1gusDemonstrationSequence[playerIndex] =
+               (prefix.lastSequence + 1) % UINT32_MODULUS
+            War1gusAiLog("war1gus-ai.prefix-handoff", {
+               {name = "cycle", value = tostring(GameCycle)},
+               {name = "player", value = tostring(playerIndex)},
+               {name = "model_steps", value = tostring(prefix.steps)},
+               {name = "stage", value = JsonString("actor")},
+               {name = "root", value = "true"},
+               {name = "last_sequence", value = tostring(prefix.lastSequence)},
+               {name = "threshold", value = tostring(PREFIX_CYCLES)},
+               {name = "pending_free", value = "true"},
+               {name = "origin", value = JsonString("model-to-teacher")}
+            })
+            TeacherStep(playerIndex)
+            return
+         end
+      end
+   end
    FinalizeEndedPlayers()
    if IsEnded(playerIndex) then return end
    local terminal = TerminalOutcome(playerIndex)
@@ -1354,8 +1833,8 @@ function War1gusAI()
          {name = "selection", value = JsonString(tostring(selected))}
       })
    else
-      world = NewWorldSnapshot(playerIndex)
-      stage = NewStage(stages[playerIndex], world)
+      world = prefixWorld or NewWorldSnapshot(playerIndex)
+      stage = prefixStage or NewStage(stages[playerIndex], world)
       stages[playerIndex] = stage
       local state, components
       state, plans, components = BuildObservation(playerIndex, world, stage, nil)
@@ -1413,10 +1892,24 @@ function War1gusAI()
       stages[playerIndex] = nil
       return
    end
+   if prefix and not async and type(sequence) == "number" and
+      sequence == math.floor(sequence) and sequence >= 0 and sequence < UINT32_MODULUS then
+      prefix.steps = prefix.steps + 1
+      prefix.lastSequence = sequence
+      War1gusAiLog("war1gus-ai.prefix-step", {
+         {name = "cycle", value = tostring(GameCycle)},
+         {name = "player", value = tostring(playerIndex)},
+         {name = "sequence", value = tostring(sequence)},
+         {name = "stage", value = JsonString(stage.kind)},
+         {name = "selection", value = tostring(selected - 1)},
+         {name = "origin", value = JsonString("model")}
+      })
+   end
 
    -- A pending reply needs the live world only after its index is valid.
    -- This also releases expired opening-builder locks before any selection.
    if world == nil then world = NewWorldSnapshot(playerIndex) end
+   if stage.kind == "actor" then LogWorkerOrders(playerIndex, sequence, world) end
    local nextStage, completed, accepted, reason =
       NextStage(playerIndex, stage, plans[selected], sequence, world)
    stages[playerIndex] = nextStage

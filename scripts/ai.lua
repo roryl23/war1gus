@@ -596,7 +596,7 @@ end
 
 local function War1gusAiTerminalState(state)
    local entityCount = math.max(0, math.floor(tonumber(state[11]) or 0))
-   local wordCount = 22 + 14 * entityCount
+   local wordCount = 22 + 19 * entityCount
    local terminalState = {}
    for index = 1, wordCount do
       terminalState[index] = state[index]

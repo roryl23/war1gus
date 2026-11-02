@@ -65,6 +65,8 @@ CUpgrade:New("upgrade-invisibility")
 CUpgrade:New("upgrade-scorpion")
 CUpgrade:New("upgrade-water-elemental")
 CUpgrade:New("upgrade-rain-of-fire")
+CUpgrade:New("upgrade-hail")
+CUpgrade:New("upgrade-freeze")
 -- For orc
 CUpgrade:New("upgrade-dark-vision")
 CUpgrade:New("upgrade-raise-dead")
@@ -332,6 +334,7 @@ DefineSpell("spell-rain-of-fire",
 		 "start-offset-x", 0,
 		 "start-offset-y", -32}},
 	"sound-when-cast", "blizzard",
+	"depend-upgrade", "upgrade-rain-of-fire",
 	"autocast", {"range", 9, "priority", {"Priority", true}, "condition", {"opponent", "only"}, "position-autocast", SpellBlizzard},
 	"ai-cast", {"range", 9, "priority", {"Priority", true}, "condition", {"opponent", "only"}, "position-autocast", SpellBlizzard}
 )
@@ -383,6 +386,7 @@ DefineSpell("spell-freeze",
 		"Building", "false",
 		"Slow", {ExactValue = 0}},
 	"sound-when-cast", "raise dead", 
+	"depend-upgrade", "upgrade-freeze",
 	"autocast", {"range", 10, "condition", {"Coward", "false", "opponent", "only"}},
 	"ai-cast", {"range", 10, "combat", "only", "condition", {"Coward", "false", "opponent", "only"}}
 )
@@ -403,6 +407,6 @@ DefineSpell("spell-hail",
 	-- Can be casted, and is effective on both allies and enemies
 	"condition", {"Building", "false", "AirUnit", "false"},
 	"sound-when-cast", "raise dead", 
-	--"depend-upgrade", "upgrade-flame-shield",
+	"depend-upgrade", "upgrade-hail",
 	"autocast", {"range", 6, "attacker", "only", "condition", {"Coward", "false"}}
 )
