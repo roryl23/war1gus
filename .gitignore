@@ -5,6 +5,7 @@ build/
 /.direnv/
 /cmake-build-*/
 .vscode/*
+.idea/*
 CMakeFiles
 .clangd
 compile_commands.json
