@@ -14,9 +14,9 @@
 #    You should have received a copy of the GNU General Public License
 #    along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-project(war1gus)
 cmake_minimum_required(VERSION 3.10)
 cmake_policy(VERSION 3.10..3.20.2)
+project(war1gus)
 set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules ${CMAKE_MODULE_PATH})
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
@@ -26,13 +26,7 @@ if(EXISTS ${WIN32_CMAKE_PREFIX_PATH})
 	message("Using prefix path ${CMAKE_PREFIX_PATH}")
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/third-party/CMakeLists.txt")
-  add_subdirectory(third-party)
-else()
-  message(WARNING "Third-party directory not populated, cannot vendor any dependencies.")
-endif()
-
-option(ENABLE_VENDORED_LIBS OFF)
+option(ENABLE_VENDORED_LIBS "Build bundled PNG and zlib" OFF)
 
 file(GLOB war1tool_SRCS
   "scripts/*.lua"
@@ -49,6 +43,7 @@ file(GLOB war1tool_SRCS
 set(war1tool_HDRS xmi2mid.h scale2x.h)
 
 if(ENABLE_VENDORED_LIBS)
+  add_subdirectory(third-party)
   vendored_png()
   vendored_zlib()
 else()

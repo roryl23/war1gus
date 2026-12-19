@@ -1,5 +1,9 @@
 #Ignore Visual Studio project files
 build/
+/result
+/result-*
+/.direnv/
+/cmake-build-*/
 .vscode/*
 CMakeFiles
 .clangd
