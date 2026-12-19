@@ -26,7 +26,18 @@ if(EXISTS ${WIN32_CMAKE_PREFIX_PATH})
 	message("Using prefix path ${CMAKE_PREFIX_PATH}")
 endif()
 
-option(ENABLE_VENDORED_LIBS "Build bundled PNG and zlib" OFF)
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/third-party/CMakeLists.txt")
+  add_subdirectory(third-party)
+  set(have_vendored_deps ON)
+else()
+  message(WARNING "Third-party directory not populated, cannot vendor any dependencies.")
+  set(have_vendored_deps OFF)
+endif()
+
+# War1gus ships the libraries it needs from the shared dependencies submodule, so
+# a plain build does not depend on which versions a distribution happens to
+# install. Packagers that insist on the system libraries can still turn this off.
+option(ENABLE_VENDORED_LIBS "Build the dependencies from third-party instead of finding them on the system" ${have_vendored_deps})
 
 file(GLOB war1tool_SRCS
   "scripts/*.lua"
@@ -43,7 +54,6 @@ file(GLOB war1tool_SRCS
 set(war1tool_HDRS xmi2mid.h scale2x.h)
 
 if(ENABLE_VENDORED_LIBS)
-  add_subdirectory(third-party)
   vendored_png()
   vendored_zlib()
 else()
@@ -173,9 +183,8 @@ if(STRATAGUS_FOUND)
       file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/war1gus.ico DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
       add_custom_target(nsis ALL
         COMMAND ${MAKENSIS} ${MAKENSIS_FLAGS} -DPORTABLE=1 -DCMAKE_CURRENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}" -DCMAKE_CURRENT_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}" ${CMAKE_CURRENT_SOURCE_DIR}/war1gus.nsi
-        COMMAND ${MAKENSIS} ${MAKENSIS_FLAGS} -DCMAKE_CURRENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}" -DCMAKE_CURRENT_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}" ${CMAKE_CURRENT_SOURCE_DIR}/war1gus.nsi
         DEPENDS war1gus.nsi war1gus war1tool COPYING war1gus.ico
-        COMMENT "Generating War1gus Windows NSIS Installers" VERBATIM
+        COMMENT "Generating the War1gus Windows portable installer" VERBATIM
         SOURCES war1gus.nsi)
     endif()
     add_definitions(-D_CRT_SECURE_NO_WARNINGS -D_CRT_SECURE_NO_DEPRECATE=1)

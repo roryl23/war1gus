@@ -34,6 +34,7 @@ stdenv.mkDerivation {
   nativeBuildInputs = [ cmake pkg-config makeWrapper ];
   buildInputs = [ libpng zlib ];
   cmakeFlags = [
+    "-DENABLE_VENDORED_LIBS=OFF"
     "-DGAMEDIR:STRING=bin"
     "-DSTRATAGUS=${stratagus}/bin/stratagus"
     "-DSTRATAGUS_INCLUDE_DIR=${stratagus}/include"
